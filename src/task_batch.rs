@@ -7,7 +7,7 @@ use crate::{PaddedType, TaskFnPointer, TaskParamPointer};
 
 pub struct Waiter {
     pub counter: AtomicUsize,
-    pub panic: AtomicPtr<Box<dyn Any + Send>>,
+    panic: AtomicPtr<Box<dyn Any + Send>>,
 }
 
 impl Waiter {
@@ -47,7 +47,7 @@ pub struct TaskBatch {
     next_byte_offset: PaddedType<AtomicUsize>,
     pub next: AtomicPtr<TaskBatch>,
     // used only by thread that takes ownership for reclamation
-    // but because of retagging/aliasing rules needs either unsafecell or atomic to pass MIRI.
+    // but because of retagging/aliasing rules needs either UnsafeCell or AtomicPtr to pass Miri.
     // should be the same machine instruction regardless of choice with Relaxed ordering.
     pub retired_next: AtomicPtr<TaskBatch>,
     pub fn_ptr: TaskFnPointer,
