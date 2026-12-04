@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
 
 use crate::{PaddedType, TaskFnPointer, TaskParamPointer};
@@ -43,27 +43,19 @@ impl Waiter {
     }
 }
 
-#[repr(align(64))]
-pub struct BatchLinks {
+pub struct TaskBatch {
+    next_byte_offset: PaddedType<AtomicUsize>,
     pub next: AtomicPtr<TaskBatch>,
     // used only by thread that takes ownership for reclamation
     // but because of retagging/aliasing rules needs either unsafecell or atomic to pass MIRI.
     // should be the same machine instruction regardless of choice with Relaxed ordering.
-    pub retired_epoch: AtomicU64,
     pub retired_next: AtomicPtr<TaskBatch>,
-}
-
-pub struct TaskBatch {
-    next_byte_offset: PaddedType<AtomicUsize>,
-    pub links: BatchLinks,
     pub fn_ptr: TaskFnPointer,
     params_ptr: TaskParamPointer,
     param_stride: usize,
     params_total_bytes: usize,
     waiter: Option<(*const Waiter, Thread)>,
 }
-
-const _: () = assert!(std::mem::size_of::<TaskBatch>() == 192);
 
 impl TaskBatch {
     pub unsafe fn new<T>(
@@ -82,11 +74,8 @@ impl TaskBatch {
             Box::new_uninit(),
             Self {
                 next_byte_offset: PaddedType(AtomicUsize::new(0)),
-                links: BatchLinks {
-                    next: AtomicPtr::new(std::ptr::null_mut()),
-                    retired_epoch: AtomicU64::new(0),
-                    retired_next: AtomicPtr::new(std::ptr::null_mut()),
-                },
+                next: AtomicPtr::new(std::ptr::null_mut()),
+                retired_next: AtomicPtr::new(std::ptr::null_mut()),
                 fn_ptr: unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) },
                 params_ptr: unsafe { NonNull::new_unchecked(params.cast::<T>()).cast() },
                 param_stride: std::mem::size_of::<T>(),

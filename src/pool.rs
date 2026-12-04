@@ -168,7 +168,6 @@ impl Drop for ZeroPool {
         // Hold all workers' retired lists until every worker has exited so no
         // worker drops a batch that another worker is still referencing.
         let _retired: Vec<_> = std::mem::take(&mut self.workers)
-            .into_vec()
             .into_iter()
             .filter_map(|handle| handle.join().ok())
             .collect();

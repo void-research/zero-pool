@@ -3,9 +3,9 @@ use crate::task_batch::TaskBatch;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct RetiredList {
-    head: *mut TaskBatch,
-    tail: *mut TaskBatch,
-    unstamped: *mut TaskBatch,
+    ready: *mut TaskBatch,
+    ready_epoch: u64,
+    pending: *mut TaskBatch,
     tick: u8,
 }
 
@@ -16,28 +16,18 @@ unsafe impl Send for RetiredList {}
 impl RetiredList {
     pub fn new() -> Self {
         RetiredList {
-            head: std::ptr::null_mut(),
-            tail: std::ptr::null_mut(),
-            unstamped: std::ptr::null_mut(),
+            ready: std::ptr::null_mut(),
+            ready_epoch: 0,
+            pending: std::ptr::null_mut(),
             tick: 0,
         }
     }
 
     pub fn push(&mut self, batch: *mut TaskBatch) {
         unsafe {
-            if self.head.is_null() {
-                self.head = batch;
-            } else {
-                (*self.tail)
-                    .links
-                    .retired_next
-                    .store(batch, Ordering::Relaxed);
-            }
-            if self.unstamped.is_null() {
-                self.unstamped = batch;
-            }
-            self.tail = batch;
+            (*batch).retired_next.store(self.pending, Ordering::Relaxed);
         }
+        self.pending = batch;
     }
 
     pub fn try_clean(&mut self, queue: &Queue, local_epoch: &AtomicU64) {
@@ -50,53 +40,41 @@ impl RetiredList {
     #[cold]
     #[inline(never)]
     fn clean(&mut self, queue: &Queue, local_epoch: &AtomicU64) {
-        if self.head.is_null() {
+        if self.ready.is_null() && self.pending.is_null() {
             return;
         }
 
         let (stamp_epoch, safe_epoch) = queue.advance_and_min_epoch(local_epoch);
 
-        // stamp all nodes retired since the last clean with the epoch before
-        // advancing. readers observing any later epoch synchronize with the
-        // advance and cannot see nodes unlinked before it
-        let mut cursor = self.unstamped;
-        while !cursor.is_null() {
-            unsafe {
-                (*cursor)
-                    .links
-                    .retired_epoch
-                    .store(stamp_epoch, Ordering::Relaxed);
-                cursor = (*cursor).links.retired_next.load(Ordering::Relaxed);
-            }
+        if !self.ready.is_null() && self.ready_epoch < safe_epoch {
+            let ready = self.ready;
+            self.ready = std::ptr::null_mut();
+            free_list(ready);
         }
-        self.unstamped = std::ptr::null_mut();
 
-        let mut current = self.head;
-
-        // list is chronologically sorted; reclaim prefix only
-        while !current.is_null() {
-            let node_epoch = unsafe { (*current).links.retired_epoch.load(Ordering::Relaxed) };
-            if node_epoch < safe_epoch {
-                let batch = unsafe { Box::from_raw(current) };
-                current = batch.links.retired_next.load(Ordering::Relaxed);
+        if self.ready.is_null() && !self.pending.is_null() {
+            let pending = self.pending;
+            self.pending = std::ptr::null_mut();
+            if stamp_epoch < safe_epoch {
+                free_list(pending);
             } else {
-                break;
+                self.ready = pending;
+                self.ready_epoch = stamp_epoch;
             }
-        }
-
-        self.head = current;
-        if current.is_null() {
-            self.tail = std::ptr::null_mut();
         }
     }
 }
 
 impl Drop for RetiredList {
     fn drop(&mut self) {
-        let mut current = self.head;
-        while !current.is_null() {
-            let batch = unsafe { Box::from_raw(current) };
-            current = batch.links.retired_next.load(Ordering::Relaxed);
-        }
+        free_list(self.ready);
+        free_list(self.pending);
+    }
+}
+
+fn free_list(mut current: *mut TaskBatch) {
+    while !current.is_null() {
+        let batch = unsafe { Box::from_raw(current) };
+        current = batch.retired_next.load(Ordering::Relaxed);
     }
 }

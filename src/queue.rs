@@ -49,7 +49,7 @@ impl Queue {
     ) {
         let prev_tail = self.tail.swap(batch, Ordering::AcqRel);
         unsafe {
-            (*prev_tail).links.next.store(batch, Ordering::Release);
+            (*prev_tail).next.store(batch, Ordering::Release);
         }
 
         let mut remaining = count.min(workers.len());
@@ -87,7 +87,7 @@ impl Queue {
                 return Some((batch, param));
             }
 
-            let next = batch.links.next.load(Ordering::Acquire);
+            let next = batch.next.load(Ordering::Acquire);
             if next.is_null() {
                 return None;
             }
@@ -171,7 +171,7 @@ impl Drop for Queue {
         let mut current = self.head.load(Ordering::Relaxed);
         while !current.is_null() {
             let batch = unsafe { Box::from_raw(current) };
-            current = batch.links.next.load(Ordering::Relaxed);
+            current = batch.next.load(Ordering::Relaxed);
         }
     }
 }
