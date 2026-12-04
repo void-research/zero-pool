@@ -1,10 +1,11 @@
 use crate::queue::{EPOCH_MASK, EPOCH_MASK_HALF, Queue};
 use crate::task_batch::TaskBatch;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct RetiredList {
     head: *mut TaskBatch,
     tail: *mut TaskBatch,
+    unstamped: *mut TaskBatch,
     tick: u8,
 }
 
@@ -17,14 +18,13 @@ impl RetiredList {
         RetiredList {
             head: std::ptr::null_mut(),
             tail: std::ptr::null_mut(),
+            unstamped: std::ptr::null_mut(),
             tick: 0,
         }
     }
 
-    pub fn push(&mut self, batch: *mut TaskBatch, epoch: usize) {
+    pub fn push(&mut self, batch: *mut TaskBatch) {
         unsafe {
-            (*batch).links.retired_epoch.store(epoch, Ordering::Relaxed);
-
             if self.head.is_null() {
                 self.head = batch;
             } else {
@@ -33,25 +33,44 @@ impl RetiredList {
                     .retired_next
                     .store(batch, Ordering::Relaxed);
             }
+            if self.unstamped.is_null() {
+                self.unstamped = batch;
+            }
             self.tail = batch;
         }
     }
 
-    pub fn try_clean(&mut self, queue: &Queue) {
+    pub fn try_clean(&mut self, queue: &Queue, local_epoch: &AtomicUsize) {
         self.tick = self.tick.wrapping_add(1);
         if self.tick == 0 {
-            self.clean(queue);
+            self.clean(queue, local_epoch);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn clean(&mut self, queue: &Queue) {
+    fn clean(&mut self, queue: &Queue, local_epoch: &AtomicUsize) {
         if self.head.is_null() {
             return;
         }
 
-        let safe_epoch = queue.advance_and_min_epoch();
+        let (stamp_epoch, safe_epoch) = queue.advance_and_min_epoch(local_epoch);
+
+        // stamp all nodes retired since the last clean with the epoch before
+        // advancing. seaders observing any later epoch synchronize with the
+        // advance and cannot see nodes unlinked before it
+        let mut cursor = self.unstamped;
+        while !cursor.is_null() {
+            unsafe {
+                (*cursor)
+                    .links
+                    .retired_epoch
+                    .store(stamp_epoch, Ordering::Relaxed);
+                cursor = (*cursor).links.retired_next.load(Ordering::Relaxed);
+            }
+        }
+        self.unstamped = std::ptr::null_mut();
+
         let mut current = self.head;
 
         // list is chronologically sorted; reclaim prefix only

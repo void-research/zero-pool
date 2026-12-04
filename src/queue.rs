@@ -16,8 +16,8 @@ pub struct Queue {
     head: PaddedType<AtomicPtr<TaskBatch>>,
     tail: PaddedType<AtomicPtr<TaskBatch>>,
     global_epoch: PaddedType<AtomicUsize>,
-    pub local_epochs: Box<[PaddedType<AtomicUsize>]>,
-    pub worker_states: Box<[PaddedType<AtomicU8>]>,
+    pub local_epochs: Box<[AtomicUsize]>,
+    pub worker_states: Box<[AtomicU8]>,
     shutdown: AtomicBool,
 }
 
@@ -26,11 +26,11 @@ impl Queue {
         let anchor = unsafe { TaskBatch::new(|_: &mut u8| {}, &mut [], None) };
 
         let local_epochs = (0..worker_count)
-            .map(|_| PaddedType(AtomicUsize::new(NOT_IN_CRITICAL)))
+            .map(|_| AtomicUsize::new(NOT_IN_CRITICAL))
             .collect();
 
         let worker_states = (0..worker_count)
-            .map(|_| PaddedType(AtomicU8::new(STATE_RUNNING)))
+            .map(|_| AtomicU8::new(STATE_RUNNING))
             .collect();
 
         Queue {
@@ -72,11 +72,11 @@ impl Queue {
         local_epoch: &AtomicUsize,
         retired_list: &mut RetiredList,
     ) -> Option<(&TaskBatch, TaskParamPointer)> {
-        let global_epoch = self.global_epoch.load(Ordering::Relaxed) & EPOCH_MASK;
+        let global_epoch = self.global_epoch.load(Ordering::Acquire) & EPOCH_MASK;
         // if our epoch is already current then avoid the SeqCst barrier
         if local_epoch.load(Ordering::Relaxed) != global_epoch {
-            // publish epoch before touching queue nodes to prevent reclamation races
-            local_epoch.store(global_epoch, Ordering::Relaxed);
+            // release finishes prior reads before advancing; SeqCst publishes epoch before head load
+            local_epoch.store(global_epoch, Ordering::Release);
             fence(Ordering::SeqCst);
         }
 
@@ -101,9 +101,7 @@ impl Queue {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    // safety, fetch a fresh epoch while unlinking to prevent preemption use after free
-                    let fresh_epoch = self.global_epoch.load(Ordering::Relaxed) & EPOCH_MASK;
-                    retired_list.push(current, fresh_epoch);
+                    retired_list.push(current);
                     current = next;
                 }
                 Err(new_head) => {
@@ -117,7 +115,7 @@ impl Queue {
     // returns true if work is available, false if shutdown
     pub fn wait_for_work(&self, local_epoch: &AtomicUsize, worker_state: &AtomicU8) -> bool {
         loop {
-            if self.shutdown.load(Ordering::Acquire) {
+            if self.shutdown.load(Ordering::Relaxed) {
                 return false;
             }
 
@@ -134,7 +132,7 @@ impl Queue {
                 return true;
             }
 
-            local_epoch.store(NOT_IN_CRITICAL, Ordering::Relaxed);
+            local_epoch.store(NOT_IN_CRITICAL, Ordering::Release);
 
             thread::park();
 
@@ -144,30 +142,31 @@ impl Queue {
         }
     }
 
-    pub fn advance_and_min_epoch(&self) -> usize {
-        let global_epoch = self
-            .global_epoch
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
+    pub fn advance_and_min_epoch(&self, local_epoch: &AtomicUsize) -> (usize, usize) {
+        // release publishes prior unlinks so readers seeing the new epoch cannot observe them
+        let prev_epoch = self.global_epoch.fetch_add(1, Ordering::Release);
+        let stamp_epoch = prev_epoch & EPOCH_MASK;
+        let new_epoch = prev_epoch.wrapping_add(1) & EPOCH_MASK;
 
-        let mut min_epoch = global_epoch & EPOCH_MASK;
-
-        // make sure we see the most recent local_epochs
+        // caller holds no batch references here; advance our own epoch before the fence
+        // so we don't pin our own old epoch and skip the SeqCst fence on the next batch
+        local_epoch.store(new_epoch, Ordering::Release);
         fence(Ordering::SeqCst);
 
-        for local_epoch in &self.local_epochs {
-            let e = local_epoch.load(Ordering::Relaxed);
+        let mut min_epoch = new_epoch;
+        for epoch in &self.local_epochs {
+            let e = epoch.load(Ordering::Acquire);
             // determine if e is older than min_epoch in the circular buffer.
             // the check (min - e) < HALF handles wrap-around
             if e != NOT_IN_CRITICAL && (min_epoch.wrapping_sub(e) & EPOCH_MASK < EPOCH_MASK_HALF) {
                 min_epoch = e;
             }
         }
-        min_epoch
+        (stamp_epoch, min_epoch)
     }
 
     pub fn shutdown(&self, workers: &[JoinHandle<RetiredList>]) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::Relaxed);
 
         for handle in workers {
             handle.thread().unpark();

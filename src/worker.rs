@@ -38,7 +38,7 @@ pub fn spawn_worker(id: usize, queue: Arc<Queue>) -> JoinHandle<RetiredList> {
 
                     batch.complete_many(completed);
 
-                    retired.try_clean(&queue);
+                    retired.try_clean(&queue, local_epoch);
                 }
             }
 
