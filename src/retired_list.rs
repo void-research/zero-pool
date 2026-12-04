@@ -1,6 +1,6 @@
-use crate::queue::{EPOCH_MASK, EPOCH_MASK_HALF, Queue};
+use crate::queue::Queue;
 use crate::task_batch::TaskBatch;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct RetiredList {
     head: *mut TaskBatch,
@@ -40,7 +40,7 @@ impl RetiredList {
         }
     }
 
-    pub fn try_clean(&mut self, queue: &Queue, local_epoch: &AtomicUsize) {
+    pub fn try_clean(&mut self, queue: &Queue, local_epoch: &AtomicU64) {
         self.tick = self.tick.wrapping_add(1);
         if self.tick == 0 {
             self.clean(queue, local_epoch);
@@ -49,7 +49,7 @@ impl RetiredList {
 
     #[cold]
     #[inline(never)]
-    fn clean(&mut self, queue: &Queue, local_epoch: &AtomicUsize) {
+    fn clean(&mut self, queue: &Queue, local_epoch: &AtomicU64) {
         if self.head.is_null() {
             return;
         }
@@ -57,7 +57,7 @@ impl RetiredList {
         let (stamp_epoch, safe_epoch) = queue.advance_and_min_epoch(local_epoch);
 
         // stamp all nodes retired since the last clean with the epoch before
-        // advancing. seaders observing any later epoch synchronize with the
+        // advancing. readers observing any later epoch synchronize with the
         // advance and cannot see nodes unlinked before it
         let mut cursor = self.unstamped;
         while !cursor.is_null() {
@@ -76,9 +76,7 @@ impl RetiredList {
         // list is chronologically sorted; reclaim prefix only
         while !current.is_null() {
             let node_epoch = unsafe { (*current).links.retired_epoch.load(Ordering::Relaxed) };
-            if safe_epoch.wrapping_sub(node_epoch).wrapping_sub(1) & EPOCH_MASK
-                < (EPOCH_MASK_HALF - 1)
-            {
+            if node_epoch < safe_epoch {
                 let batch = unsafe { Box::from_raw(current) };
                 current = batch.links.retired_next.load(Ordering::Relaxed);
             } else {
