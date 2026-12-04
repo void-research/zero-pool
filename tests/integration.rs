@@ -2,7 +2,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use zero_pool::ZeroPool;
@@ -16,6 +16,15 @@ fn compute_task(params: &mut TaskParams) {
     params.result = params.value * 2 + 1;
 }
 
+struct SharedParams<'a> {
+    value: u64,
+    sum: &'a AtomicU64,
+}
+
+fn accumulate_task(params: &SharedParams<'_>) {
+    params.sum.fetch_add(params.value, Ordering::Relaxed);
+}
+
 #[test]
 fn test_basic_functionality() {
     let pool = ZeroPool::new();
@@ -24,9 +33,38 @@ fn test_basic_functionality() {
         result: 0,
     }];
 
-    pool.run(compute_task, &mut params);
+    pool.run_mut(compute_task, &mut params);
 
     assert_eq!(params[0].result, 85);
+}
+
+#[test]
+fn test_read_only_run_and_scope() {
+    let pool = ZeroPool::new();
+    let sum = AtomicU64::new(0);
+    let p1 = [
+        SharedParams {
+            value: 10,
+            sum: &sum,
+        },
+        SharedParams {
+            value: 20,
+            sum: &sum,
+        },
+    ];
+    let p2 = [SharedParams {
+        value: 12,
+        sum: &sum,
+    }];
+
+    pool.run(accumulate_task, &p1);
+    assert_eq!(sum.load(Ordering::Relaxed), 30);
+
+    pool.scope(|s| {
+        s.run(accumulate_task, &p1);
+        s.run(accumulate_task, &p2);
+    });
+    assert_eq!(sum.load(Ordering::Relaxed), 72);
 }
 
 // Excluded under Miri: `global_pool()` is stored in a static `OnceLock`, so its worker
@@ -41,7 +79,7 @@ fn test_global_pool_usage() {
         result: 0,
     }];
 
-    pool.run(compute_task, &mut params);
+    pool.run_mut(compute_task, &mut params);
 
     assert_eq!(params[0].result, 43);
     assert!(
@@ -61,7 +99,7 @@ fn test_batch_submission() {
         })
         .collect();
 
-    pool.run(compute_task, &mut tasks);
+    pool.run_mut(compute_task, &mut tasks);
 
     for (i, task) in tasks.iter().enumerate() {
         assert_eq!(
@@ -75,7 +113,8 @@ fn test_batch_submission() {
 #[test]
 fn test_empty_batch_submission() {
     let pool = ZeroPool::new();
-    pool.run(compute_task, &mut []);
+    pool.run_mut(compute_task, &mut []);
+    pool.run(accumulate_task, &[]);
 }
 
 #[test]
@@ -90,7 +129,7 @@ fn test_worker_counts() {
             })
             .collect();
 
-        pool.run(compute_task, &mut tasks);
+        pool.run_mut(compute_task, &mut tasks);
 
         for (i, task) in tasks.iter().enumerate() {
             assert_eq!(
@@ -113,7 +152,7 @@ fn test_pool_lifecycle_and_recreation() {
             })
             .collect();
 
-        pool.run(compute_task, &mut tasks);
+        pool.run_mut(compute_task, &mut tasks);
 
         for (i, task) in tasks.iter().enumerate() {
             assert_eq!(task.result, (i as u64) * 2 + 1);
@@ -134,8 +173,8 @@ fn test_scope() {
     }];
 
     pool.scope(|s| {
-        s.run(compute_task, &mut p1);
-        s.run(compute_task, &mut p2);
+        s.run_mut(compute_task, &mut p1);
+        s.run_mut(compute_task, &mut p2);
     });
 
     assert_eq!(p1[0].result, 21);
@@ -152,7 +191,7 @@ fn test_scope_wait_and_is_complete() {
         result: 0,
     }];
     pool.scope(|s| {
-        s.run(compute_task, &mut p1);
+        s.run_mut(compute_task, &mut p1);
         s.wait();
         assert!(s.is_complete());
     });
@@ -162,7 +201,7 @@ fn test_scope_wait_and_is_complete() {
         value: p1[0].result,
         result: 0,
     }];
-    pool.run(compute_task, &mut p2);
+    pool.run_mut(compute_task, &mut p2);
 
     assert_eq!(p1[0].result, 11);
     assert_eq!(p2[0].result, 23);
@@ -178,7 +217,7 @@ fn test_scope_panic_safety() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.scope(|s| {
-            s.run(compute_task, &mut p1);
+            s.run_mut(compute_task, &mut p1);
             panic!("intentional panic inside scope");
         });
     }));
@@ -201,7 +240,7 @@ fn test_worker_panic_propagation() {
     let mut items: Vec<u64> = (0..16).collect();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pool.run(maybe_panic, &mut items);
+        pool.run_mut(maybe_panic, &mut items);
     }));
 
     let err = result.expect_err("worker panic should propagate to caller");
@@ -212,7 +251,7 @@ fn test_worker_panic_propagation() {
         value: 7,
         result: 0,
     }];
-    pool.run(compute_task, &mut check);
+    pool.run_mut(compute_task, &mut check);
     assert_eq!(check[0].result, 15);
 }
 
@@ -226,7 +265,7 @@ fn test_multiple_concurrent_worker_panics() {
     let mut items = [0u64; 16];
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pool.run(always_panic, &mut items);
+        pool.run_mut(always_panic, &mut items);
     }));
 
     let err = result.expect_err("panic should propagate without leaking extra payloads");
@@ -244,7 +283,7 @@ fn test_scope_closure_and_worker_both_panic() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.scope(|s| {
-            s.run(worker_panic, &mut items);
+            s.run_mut(worker_panic, &mut items);
             panic!("closure panic");
         });
     }));
@@ -261,10 +300,10 @@ fn test_detached_submission() {
     let ptr = Box::into_raw(Box::new(completed.clone()));
     unsafe {
         pool.run_detached(
-            |counter: &mut Arc<AtomicUsize>| {
+            |counter: &Arc<AtomicUsize>| {
                 counter.fetch_add(1, Ordering::Relaxed);
             },
-            std::ptr::slice_from_raw_parts_mut(ptr, 1),
+            std::ptr::slice_from_raw_parts(ptr, 1),
         );
     }
 
@@ -280,6 +319,40 @@ fn test_detached_submission() {
 }
 
 #[test]
+fn test_detached_mut_submission() {
+    struct DetachedMut {
+        value: u64,
+        done: Arc<AtomicUsize>,
+    }
+
+    let pool = ZeroPool::new();
+    let done = Arc::new(AtomicUsize::new(0));
+    let ptr = Box::into_raw(Box::new(DetachedMut {
+        value: 21,
+        done: done.clone(),
+    }));
+
+    unsafe {
+        pool.run_detached_mut(
+            |item: &mut DetachedMut| {
+                item.value *= 2;
+                item.done.fetch_add(1, Ordering::Release);
+            },
+            std::ptr::slice_from_raw_parts_mut(ptr, 1),
+        );
+    }
+
+    while done.load(Ordering::Acquire) < 1 {
+        std::thread::yield_now();
+    }
+
+    drop(pool);
+
+    let item = unsafe { Box::from_raw(ptr) };
+    assert_eq!(item.value, 42);
+}
+
+#[test]
 fn test_detached_batch_submission() {
     let pool = ZeroPool::new();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -290,7 +363,7 @@ fn test_detached_batch_submission() {
 
     unsafe {
         pool.run_detached(
-            |counter: &mut Arc<AtomicUsize>| {
+            |counter: &Arc<AtomicUsize>| {
                 counter.fetch_add(1, Ordering::Relaxed);
             },
             ptr,
@@ -315,10 +388,10 @@ fn test_detached_panic_keeps_pool_healthy() {
 
     unsafe {
         pool.run_detached(
-            |_: &mut u64| {
+            |_: &u64| {
                 panic!("detached boom");
             },
-            std::ptr::slice_from_raw_parts_mut(ptr, 1),
+            std::ptr::slice_from_raw_parts(ptr, 1),
         );
     }
 
@@ -327,7 +400,7 @@ fn test_detached_panic_keeps_pool_healthy() {
         value: 9,
         result: 0,
     }];
-    pool.run(compute_task, &mut check);
+    pool.run_mut(compute_task, &mut check);
     assert_eq!(check[0].result, 19);
 
     drop(pool);
@@ -349,7 +422,7 @@ fn test_concurrent_producers() {
                         result: 0,
                     })
                     .collect();
-                pool.run(compute_task, &mut tasks);
+                pool.run_mut(compute_task, &mut tasks);
                 for (i, task) in tasks.iter().enumerate() {
                     assert_eq!(task.result, ((producer_id * 100 + i) as u64) * 2 + 1);
                 }
@@ -375,7 +448,7 @@ fn test_consecutive_batches() {
             })
             .collect();
 
-        pool.run(compute_task, &mut tasks);
+        pool.run_mut(compute_task, &mut tasks);
 
         for (i, task) in tasks.iter().enumerate() {
             assert_eq!(task.result, ((round * 100 + i) as u64) * 2 + 1);
@@ -393,7 +466,7 @@ fn test_reclaim_trigger() {
     }];
 
     for _ in 0..550 {
-        pool.run(compute_task, &mut params);
+        pool.run_mut(compute_task, &mut params);
     }
     assert_eq!(params[0].result, 3);
 }

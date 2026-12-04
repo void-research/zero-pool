@@ -21,7 +21,7 @@ fn individual_tasks(b: &mut Bencher) {
 
         pool.scope(|s| {
             for result in &mut results {
-                s.run(index_task_fn, std::slice::from_mut(result));
+                s.run_mut(index_task_fn, std::slice::from_mut(result));
             }
         });
 

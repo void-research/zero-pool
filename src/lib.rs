@@ -14,7 +14,7 @@
 //!
 //! let pool = ZeroPool::new();
 //! let mut params = [Params { value: 42, result: 0 }];
-//! pool.run(task, &mut params);
+//! pool.run_mut(task, &mut params);
 //! assert_eq!(params[0].result, 84);
 //! ```
 

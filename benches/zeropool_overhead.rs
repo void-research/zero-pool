@@ -19,7 +19,7 @@ fn overhead(b: &mut Bencher) {
     b.iter(|| {
         let mut results = vec![0; TASK_COUNT];
 
-        pool.run(index_task_fn, &mut results);
+        pool.run_mut(index_task_fn, &mut results);
 
         black_box(results);
     });

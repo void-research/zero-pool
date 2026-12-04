@@ -41,7 +41,7 @@ fn heavy_compute(b: &mut Bencher) {
     b.iter(|| {
         let mut results = seeds.clone();
 
-        pool.run(heavy_compute_task_fn, &mut results);
+        pool.run_mut(heavy_compute_task_fn, &mut results);
 
         black_box(results);
     });

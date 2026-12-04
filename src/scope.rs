@@ -1,3 +1,4 @@
+use crate::TaskFnPointer;
 use crate::pool::ZeroPool;
 use crate::task_batch::{TaskBatch, Waiter};
 use std::marker::PhantomData;
@@ -26,21 +27,24 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     }
 
     /// Submits tasks to the pool within this scope.
-    pub fn run<T: Send + 'scope>(&self, task_fn: fn(&mut T), params: &'scope mut [T]) {
+    pub fn run<T: Sync + 'scope>(&self, task_fn: fn(&T), params: &'scope [T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_raw(fn_ptr, std::ptr::from_ref(params).cast_mut()) };
+    }
+
+    /// Submits mutable tasks to the pool within this scope.
+    pub fn run_mut<T: Send + 'scope>(&self, task_fn: fn(&mut T), params: &'scope mut [T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_raw(fn_ptr, params) };
+    }
+
+    unsafe fn run_raw<T>(&self, fn_ptr: TaskFnPointer, params: *mut [T]) {
         if !params.is_empty() {
-            self.waiter
-                .counter
-                .fetch_add(params.len(), Ordering::Relaxed);
-            let batch = unsafe {
-                TaskBatch::new(
-                    task_fn,
-                    params,
-                    Some((&raw const self.waiter, self.thread.clone())),
-                )
-            };
-            self.pool
-                .queue
-                .enqueue(batch, params.len(), &self.pool.workers);
+            let len = params.len();
+            self.waiter.counter.fetch_add(len, Ordering::Relaxed);
+            let waiter = Some((&raw const self.waiter, self.thread.clone()));
+            let batch = unsafe { TaskBatch::new(fn_ptr, params, waiter) };
+            self.pool.queue.enqueue(batch, len, &self.pool.workers);
         }
     }
 

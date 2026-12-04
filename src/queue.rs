@@ -21,7 +21,7 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(worker_count: usize) -> Self {
-        let anchor = unsafe { TaskBatch::new(|_: &mut u8| {}, &mut [], None) };
+        let anchor = unsafe { TaskBatch::new::<u8>(|_| {}, &mut [], None) };
 
         let local_epochs = (0..worker_count)
             .map(|_| AtomicU64::new(NOT_IN_CRITICAL))
@@ -44,21 +44,17 @@ impl Queue {
     pub fn enqueue(
         &self,
         batch: *mut TaskBatch,
-        count: usize,
+        mut count: usize,
         workers: &[JoinHandle<RetiredList>],
     ) {
         let prev_tail = self.tail.swap(batch, Ordering::AcqRel);
-        unsafe {
-            (*prev_tail).next.store(batch, Ordering::Release);
-        }
+        unsafe { (*prev_tail).next.store(batch, Ordering::Release) };
 
-        let mut remaining = count.min(workers.len());
-
-        for (state, handle) in self.worker_states.iter().zip(workers.iter()) {
+        for (state, handle) in self.worker_states.iter().zip(workers) {
             if state.swap(STATE_NOTIFIED, Ordering::Release) == STATE_SLEEPING {
                 handle.thread().unpark();
-                remaining -= 1;
-                if remaining == 0 {
+                count -= 1;
+                if count == 0 {
                     break;
                 }
             }
@@ -92,20 +88,18 @@ impl Queue {
                 return None;
             }
 
-            match self.head.compare_exchange_weak(
+            current = match self.head.compare_exchange_weak(
                 current,
                 next,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
-                Ok(_) => {
-                    retired_list.push(current);
-                    current = next;
+                Ok(old_head) => {
+                    retired_list.push(old_head);
+                    next
                 }
-                Err(new_head) => {
-                    current = new_head;
-                }
-            }
+                Err(new_head) => new_head,
+            };
         }
     }
 
@@ -122,17 +116,13 @@ impl Queue {
                     STATE_RUNNING,
                     STATE_SLEEPING,
                     Ordering::Relaxed,
-                    Ordering::Acquire,
+                    Ordering::Relaxed,
                 )
-                .is_err()
+                .is_ok()
             {
-                worker_state.swap(STATE_RUNNING, Ordering::Acquire);
-                return true;
+                local_epoch.store(NOT_IN_CRITICAL, Ordering::Release);
+                thread::park();
             }
-
-            local_epoch.store(NOT_IN_CRITICAL, Ordering::Release);
-
-            thread::park();
 
             if worker_state.swap(STATE_RUNNING, Ordering::Acquire) == STATE_NOTIFIED {
                 return true;

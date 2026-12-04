@@ -59,7 +59,7 @@ pub struct TaskBatch {
 
 impl TaskBatch {
     pub unsafe fn new<T>(
-        task_fn: fn(&mut T),
+        fn_ptr: TaskFnPointer,
         params: *mut [T],
         waiter: Option<(*const Waiter, Thread)>,
     ) -> *mut Self {
@@ -76,7 +76,7 @@ impl TaskBatch {
                 next_byte_offset: PaddedType(AtomicUsize::new(0)),
                 next: AtomicPtr::new(std::ptr::null_mut()),
                 retired_next: AtomicPtr::new(std::ptr::null_mut()),
-                fn_ptr: unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) },
+                fn_ptr,
                 params_ptr: unsafe { NonNull::new_unchecked(params.cast::<T>()).cast() },
                 param_stride: std::mem::size_of::<T>(),
                 params_total_bytes: std::mem::size_of::<T>() * params.len(),
@@ -106,9 +106,7 @@ impl TaskBatch {
             }
             .is_err()
             {
-                unsafe {
-                    drop(Box::from_raw(raw));
-                }
+                unsafe { drop(Box::from_raw(raw)) };
             }
         }
     }

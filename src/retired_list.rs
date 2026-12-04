@@ -24,9 +24,7 @@ impl RetiredList {
     }
 
     pub fn push(&mut self, batch: *mut TaskBatch) {
-        unsafe {
-            (*batch).retired_next.store(self.pending, Ordering::Relaxed);
-        }
+        unsafe { (*batch).retired_next.store(self.pending, Ordering::Relaxed) };
         self.pending = batch;
     }
 

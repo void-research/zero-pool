@@ -14,11 +14,7 @@ pub fn spawn_worker(id: usize, queue: Arc<Queue>) -> JoinHandle<RetiredList> {
             let local_epoch = &queue.local_epochs[id];
             let worker_state = &queue.worker_states[id];
 
-            loop {
-                if !queue.wait_for_work(local_epoch, worker_state) {
-                    break;
-                }
-
+            while queue.wait_for_work(local_epoch, worker_state) {
                 while let Some((batch, first_param)) =
                     queue.get_next_batch(local_epoch, &mut retired)
                 {

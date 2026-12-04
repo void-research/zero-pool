@@ -1,4 +1,5 @@
 use crate::{
+    TaskFnPointer,
     queue::Queue,
     retired_list::RetiredList,
     scope::Scope,
@@ -84,8 +85,8 @@ impl ZeroPool {
     /// let mut p2 = [Params { value: 20, result: 0 }];
     ///
     /// pool.scope(|s| {
-    ///     s.run(compute, &mut p1);
-    ///     s.run(compute, &mut p2);
+    ///     s.run_mut(compute, &mut p1);
+    ///     s.run_mut(compute, &mut p2);
     /// });
     ///
     /// assert_eq!(p1[0].result, 20);
@@ -103,7 +104,29 @@ impl ZeroPool {
     /// Submits tasks and waits for all to complete.
     ///
     /// If any task panics, the panic is propagated to the caller once all tasks complete.
-    /// Zero-sized parameter types (`size_of::<T>() == 0`) are rejected at compile time.
+    ///
+    /// ```rust
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use zero_pool::ZeroPool;
+    ///
+    /// struct Params<'a> { value: u64, sum: &'a AtomicU64 }
+    /// fn accumulate(p: &Params<'_>) { p.sum.fetch_add(p.value, Ordering::Relaxed); }
+    ///
+    /// let pool = ZeroPool::new();
+    /// let sum = AtomicU64::new(0);
+    /// let params = [Params { value: 20, sum: &sum }, Params { value: 22, sum: &sum }];
+    /// pool.run(accumulate, &params);
+    /// assert_eq!(sum.load(Ordering::Relaxed), 42);
+    /// ```
+    pub fn run<T: Sync>(&self, task_fn: fn(&T), params: &[T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_raw(fn_ptr, std::ptr::from_ref(params).cast_mut()) };
+    }
+
+    /// Submits mutable tasks and waits for all to complete.
+    ///
+    /// Each task receives exclusive mutable access to its own element in `params`.
+    /// If any task panics, the panic is propagated to the caller once all tasks complete.
     ///
     /// ```rust
     /// use zero_pool::ZeroPool;
@@ -113,39 +136,50 @@ impl ZeroPool {
     ///
     /// let pool = ZeroPool::new();
     /// let mut params = [Params { value: 42, result: 0 }];
-    /// pool.run(compute, &mut params);
+    /// pool.run_mut(compute, &mut params);
     /// assert_eq!(params[0].result, 84);
     /// ```
-    ///
-    /// ```compile_fail
-    /// use zero_pool::ZeroPool;
-    /// let pool = ZeroPool::new();
-    /// pool.run(|_: &mut ()| {}, &mut [(), ()]);
-    /// ```
-    pub fn run<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
-        if !params.is_empty() {
-            let waiter = Waiter::new(params.len());
-            let batch = unsafe {
-                TaskBatch::new(
-                    task_fn,
-                    params,
-                    Some((&raw const waiter, thread::current())),
-                )
-            };
-            self.queue.enqueue(batch, params.len(), &self.workers);
-            waiter.wait();
-        }
+    pub fn run_mut<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_raw(fn_ptr, params) };
     }
 
     /// Submits tasks without waiting for completion.
     ///
     /// # Safety
     ///
+    /// The caller must ensure that `params` remains valid for shared reads until all
+    /// tasks finish.
+    pub unsafe fn run_detached<T: Sync>(&self, task_fn: fn(&T), params: *const [T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_detached_raw(fn_ptr, params.cast_mut()) };
+    }
+
+    /// Submits mutable tasks without waiting for completion.
+    ///
+    /// # Safety
+    ///
     /// The caller must ensure that `params` is valid for mutable access and remains
     /// alive without aliasing until all tasks finish.
-    pub unsafe fn run_detached<T: Send>(&self, task_fn: fn(&mut T), params: *mut [T]) {
+    pub unsafe fn run_detached_mut<T: Send>(&self, task_fn: fn(&mut T), params: *mut [T]) {
+        let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
+        unsafe { self.run_detached_raw(fn_ptr, params) };
+    }
+
+    unsafe fn run_raw<T>(&self, fn_ptr: TaskFnPointer, params: *mut [T]) {
         if !params.is_empty() {
-            let batch = unsafe { TaskBatch::new(task_fn, params, None) };
+            let waiter = Waiter::new(params.len());
+            let batch = unsafe {
+                TaskBatch::new(fn_ptr, params, Some((&raw const waiter, thread::current())))
+            };
+            self.queue.enqueue(batch, params.len(), &self.workers);
+            waiter.wait();
+        }
+    }
+
+    unsafe fn run_detached_raw<T>(&self, fn_ptr: TaskFnPointer, params: *mut [T]) {
+        if !params.is_empty() {
+            let batch = unsafe { TaskBatch::new(fn_ptr, params, None) };
             self.queue.enqueue(batch, params.len(), &self.workers);
         }
     }
