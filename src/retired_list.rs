@@ -8,6 +8,10 @@ pub struct RetiredList {
     tick: u8,
 }
 
+// SAFETY: A `RetiredList` is only transferred to the dropping thread when a worker
+// exits, and its batches are only freed once all workers have been joined.
+unsafe impl Send for RetiredList {}
+
 impl RetiredList {
     pub fn new() -> Self {
         RetiredList {
@@ -19,12 +23,15 @@ impl RetiredList {
 
     pub fn push(&mut self, batch: *mut TaskBatch, epoch: usize) {
         unsafe {
-            (*batch).retired_epoch.store(epoch, Ordering::Relaxed);
+            (*batch).links.retired_epoch.store(epoch, Ordering::Relaxed);
 
             if self.head.is_null() {
                 self.head = batch;
             } else {
-                (*self.tail).retired_next.store(batch, Ordering::Relaxed);
+                (*self.tail)
+                    .links
+                    .retired_next
+                    .store(batch, Ordering::Relaxed);
             }
             self.tail = batch;
         }
@@ -45,12 +52,12 @@ impl RetiredList {
 
         // list is chronologically sorted; reclaim prefix only
         while !current.is_null() {
-            let node_epoch = unsafe { (*current).retired_epoch.load(Ordering::Relaxed) };
+            let node_epoch = unsafe { (*current).links.retired_epoch.load(Ordering::Relaxed) };
             if safe_epoch.wrapping_sub(node_epoch).wrapping_sub(1) & EPOCH_MASK
                 < (EPOCH_MASK_HALF - 1)
             {
                 let batch = unsafe { Box::from_raw(current) };
-                current = batch.retired_next.load(Ordering::Relaxed);
+                current = batch.links.retired_next.load(Ordering::Relaxed);
             } else {
                 break;
             }
@@ -68,7 +75,7 @@ impl Drop for RetiredList {
         let mut current = self.head;
         while !current.is_null() {
             let batch = unsafe { Box::from_raw(current) };
-            current = batch.retired_next.load(Ordering::Relaxed);
+            current = batch.links.retired_next.load(Ordering::Relaxed);
         }
     }
 }

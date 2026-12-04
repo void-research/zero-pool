@@ -9,29 +9,24 @@ use zero_pool::ZeroPool;
 
 struct TaskParams {
     value: u64,
-    result: *mut u64,
+    result: u64,
 }
 
-fn compute_task(params: &TaskParams) {
-    unsafe {
-        *params.result = params.value * 2 + 1;
-    }
+fn compute_task(params: &mut TaskParams) {
+    params.result = params.value * 2 + 1;
 }
 
 #[test]
 fn test_basic_functionality() {
     let pool = ZeroPool::new();
-    let mut result = 0;
+    let mut params = [TaskParams {
+        value: 42,
+        result: 0,
+    }];
 
-    pool.run(
-        compute_task,
-        &[TaskParams {
-            value: 42,
-            result: &raw mut result,
-        }],
-    );
+    pool.run(compute_task, &mut params);
 
-    assert_eq!(result, 85);
+    assert_eq!(params[0].result, 85);
 }
 
 // Excluded under Miri: `global_pool()` is stored in a static `OnceLock`, so its worker
@@ -41,17 +36,14 @@ fn test_basic_functionality() {
 #[cfg(not(miri))]
 fn test_global_pool_usage() {
     let pool = zero_pool::global_pool();
-    let mut result = 0;
+    let mut params = [TaskParams {
+        value: 21,
+        result: 0,
+    }];
 
-    pool.run(
-        compute_task,
-        &[TaskParams {
-            value: 21,
-            result: &raw mut result,
-        }],
-    );
+    pool.run(compute_task, &mut params);
 
-    assert_eq!(result, 43);
+    assert_eq!(params[0].result, 43);
     assert!(
         std::ptr::eq(pool, zero_pool::global_pool()),
         "Global pool should be a singleton"
@@ -61,29 +53,29 @@ fn test_global_pool_usage() {
 #[test]
 fn test_batch_submission() {
     let pool = ZeroPool::new();
-    let count = 100;
-    let mut results = vec![0; count];
-
-    let tasks: Vec<_> = results
-        .iter_mut()
-        .enumerate()
-        .map(|(i, result)| TaskParams {
-            value: i as u64,
-            result,
+    let count = 100u64;
+    let mut tasks: Vec<_> = (0..count)
+        .map(|i| TaskParams {
+            value: i,
+            result: 0,
         })
         .collect();
 
-    pool.run(compute_task, &tasks);
+    pool.run(compute_task, &mut tasks);
 
-    for (i, &res) in results.iter().enumerate() {
-        assert_eq!(res, (i as u64) * 2 + 1, "Task {i} computed incorrect value");
+    for (i, task) in tasks.iter().enumerate() {
+        assert_eq!(
+            task.result,
+            (i as u64) * 2 + 1,
+            "Task {i} computed incorrect value"
+        );
     }
 }
 
 #[test]
 fn test_empty_batch_submission() {
     let pool = ZeroPool::new();
-    pool.run(compute_task, &[]);
+    pool.run(compute_task, &mut []);
 }
 
 #[test]
@@ -91,22 +83,18 @@ fn test_worker_counts() {
     for worker_count in [1, 2, 4] {
         let pool = ZeroPool::with_workers(NonZeroUsize::new(worker_count).unwrap());
         let task_count = worker_count * 10;
-        let mut results = vec![0; task_count];
-
-        let tasks: Vec<_> = results
-            .iter_mut()
-            .enumerate()
-            .map(|(i, result)| TaskParams {
+        let mut tasks: Vec<_> = (0..task_count)
+            .map(|i| TaskParams {
                 value: i as u64,
-                result,
+                result: 0,
             })
             .collect();
 
-        pool.run(compute_task, &tasks);
+        pool.run(compute_task, &mut tasks);
 
-        for (i, &res) in results.iter().enumerate() {
+        for (i, task) in tasks.iter().enumerate() {
             assert_eq!(
-                res,
+                task.result,
                 (i as u64) * 2 + 1,
                 "Worker count {worker_count}, task {i} failed"
             );
@@ -118,21 +106,17 @@ fn test_worker_counts() {
 fn test_pool_lifecycle_and_recreation() {
     for _ in 0..3 {
         let pool = ZeroPool::new();
-        let mut results = [0; 20];
-
-        let tasks: Vec<_> = results
-            .iter_mut()
-            .enumerate()
-            .map(|(i, result)| TaskParams {
-                value: i as u64,
-                result,
+        let mut tasks: Vec<_> = (0..20u64)
+            .map(|i| TaskParams {
+                value: i,
+                result: 0,
             })
             .collect();
 
-        pool.run(compute_task, &tasks);
+        pool.run(compute_task, &mut tasks);
 
-        for (i, &res) in results.iter().enumerate() {
-            assert_eq!(res, (i as u64) * 2 + 1);
+        for (i, task) in tasks.iter().enumerate() {
+            assert_eq!(task.result, (i as u64) * 2 + 1);
         }
     }
 }
@@ -140,77 +124,133 @@ fn test_pool_lifecycle_and_recreation() {
 #[test]
 fn test_scope() {
     let pool = ZeroPool::new();
-    let mut r1 = 0;
-    let mut r2 = 0;
-
-    let p1 = [TaskParams {
+    let mut p1 = [TaskParams {
         value: 10,
-        result: &raw mut r1,
+        result: 0,
     }];
-    let p2 = [TaskParams {
+    let mut p2 = [TaskParams {
         value: 20,
-        result: &raw mut r2,
+        result: 0,
     }];
 
     pool.scope(|s| {
-        s.run(compute_task, &p1);
-        s.run(compute_task, &p2);
+        s.run(compute_task, &mut p1);
+        s.run(compute_task, &mut p2);
     });
 
-    assert_eq!(r1, 21);
-    assert_eq!(r2, 41);
+    assert_eq!(p1[0].result, 21);
+    assert_eq!(p2[0].result, 41);
 }
 
 #[test]
 fn test_scope_wait_and_is_complete() {
     let pool = ZeroPool::new();
-    let mut r1 = 0;
-    let mut r2 = 0;
 
     // Phase 1
-    let p1 = [TaskParams {
+    let mut p1 = [TaskParams {
         value: 5,
-        result: &raw mut r1,
+        result: 0,
     }];
     pool.scope(|s| {
-        s.run(compute_task, &p1);
+        s.run(compute_task, &mut p1);
         s.wait();
         assert!(s.is_complete());
     });
 
     // Phase 2 using phase 1's output
-    let p2 = [TaskParams {
-        value: r1,
-        result: &raw mut r2,
+    let mut p2 = [TaskParams {
+        value: p1[0].result,
+        result: 0,
     }];
-    pool.run(compute_task, &p2);
+    pool.run(compute_task, &mut p2);
 
-    assert_eq!(r1, 11);
-    assert_eq!(r2, 23);
+    assert_eq!(p1[0].result, 11);
+    assert_eq!(p2[0].result, 23);
 }
 
 #[test]
 fn test_scope_panic_safety() {
     let pool = ZeroPool::new();
-    let mut r1 = 0;
-
-    let p1 = [TaskParams {
+    let mut p1 = [TaskParams {
         value: 10,
-        result: &raw mut r1,
+        result: 0,
     }];
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pool.scope(|s| {
-            s.run(compute_task, &p1);
+            s.run(compute_task, &mut p1);
             panic!("intentional panic inside scope");
         });
     }));
 
     assert!(result.is_err());
     assert_eq!(
-        r1, 21,
+        p1[0].result, 21,
         "Task should complete even when scope closure panics"
     );
+}
+
+#[test]
+fn test_worker_panic_propagation() {
+    fn maybe_panic(val: &mut u64) {
+        assert!(*val != 5, "boom from worker");
+        *val *= 2;
+    }
+
+    let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
+    let mut items: Vec<u64> = (0..16).collect();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.run(maybe_panic, &mut items);
+    }));
+
+    let err = result.expect_err("worker panic should propagate to caller");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"boom from worker"));
+
+    // Pool and workers remain healthy after panic
+    let mut check = [TaskParams {
+        value: 7,
+        result: 0,
+    }];
+    pool.run(compute_task, &mut check);
+    assert_eq!(check[0].result, 15);
+}
+
+#[test]
+fn test_multiple_concurrent_worker_panics() {
+    fn always_panic(_: &mut u64) {
+        panic!("multi boom");
+    }
+
+    let pool = ZeroPool::with_workers(NonZeroUsize::new(4).unwrap());
+    let mut items = [0u64; 16];
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.run(always_panic, &mut items);
+    }));
+
+    let err = result.expect_err("panic should propagate without leaking extra payloads");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"multi boom"));
+}
+
+#[test]
+fn test_scope_closure_and_worker_both_panic() {
+    fn worker_panic(_: &mut u64) {
+        panic!("worker panic");
+    }
+
+    let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
+    let mut items = [0u64; 8];
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.scope(|s| {
+            s.run(worker_panic, &mut items);
+            panic!("closure panic");
+        });
+    }));
+
+    let err = result.expect_err("closure panic should unwind without double-panic abort");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"closure panic"));
 }
 
 #[test]
@@ -221,10 +261,10 @@ fn test_detached_submission() {
     let ptr = Box::into_raw(Box::new(completed.clone()));
     unsafe {
         pool.run_detached(
-            |counter: &Arc<AtomicUsize>| {
+            |counter: &mut Arc<AtomicUsize>| {
                 counter.fetch_add(1, Ordering::Relaxed);
             },
-            std::ptr::slice_from_raw_parts(ptr, 1),
+            std::ptr::slice_from_raw_parts_mut(ptr, 1),
         );
     }
 
@@ -250,7 +290,7 @@ fn test_detached_batch_submission() {
 
     unsafe {
         pool.run_detached(
-            |counter: &Arc<AtomicUsize>| {
+            |counter: &mut Arc<AtomicUsize>| {
                 counter.fetch_add(1, Ordering::Relaxed);
             },
             ptr,
@@ -269,25 +309,76 @@ fn test_detached_batch_submission() {
 }
 
 #[test]
+fn test_detached_panic_keeps_pool_healthy() {
+    let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
+    let ptr = Box::into_raw(Box::new(0u64));
+
+    unsafe {
+        pool.run_detached(
+            |_: &mut u64| {
+                panic!("detached boom");
+            },
+            std::ptr::slice_from_raw_parts_mut(ptr, 1),
+        );
+    }
+
+    // Subsequent work must still run on healthy workers
+    let mut check = [TaskParams {
+        value: 9,
+        result: 0,
+    }];
+    pool.run(compute_task, &mut check);
+    assert_eq!(check[0].result, 19);
+
+    drop(pool);
+    unsafe {
+        drop(Box::from_raw(ptr));
+    }
+}
+
+#[test]
+fn test_concurrent_producers() {
+    let pool = Arc::new(ZeroPool::with_workers(NonZeroUsize::new(4).unwrap()));
+    let handles: Vec<_> = (0..4)
+        .map(|producer_id| {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let mut tasks: Vec<_> = (0..20)
+                    .map(|i| TaskParams {
+                        value: (producer_id * 100 + i) as u64,
+                        result: 0,
+                    })
+                    .collect();
+                pool.run(compute_task, &mut tasks);
+                for (i, task) in tasks.iter().enumerate() {
+                    assert_eq!(task.result, ((producer_id * 100 + i) as u64) * 2 + 1);
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
 fn test_consecutive_batches() {
     let pool = ZeroPool::new();
     let batch_size = 10;
 
     for round in 0..3 {
-        let mut results = vec![0u64; batch_size];
-        let tasks: Vec<_> = results
-            .iter_mut()
-            .enumerate()
-            .map(|(i, result)| TaskParams {
+        let mut tasks: Vec<_> = (0..batch_size)
+            .map(|i| TaskParams {
                 value: (round * 100 + i) as u64,
-                result,
+                result: 0,
             })
             .collect();
 
-        pool.run(compute_task, &tasks);
+        pool.run(compute_task, &mut tasks);
 
-        for (i, &res) in results.iter().enumerate() {
-            assert_eq!(res, ((round * 100 + i) as u64) * 2 + 1);
+        for (i, task) in tasks.iter().enumerate() {
+            assert_eq!(task.result, ((round * 100 + i) as u64) * 2 + 1);
         }
     }
 }
@@ -296,14 +387,13 @@ fn test_consecutive_batches() {
 fn test_reclaim_trigger() {
     // >256 submissions for each worker
     let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
-    let mut result = 0;
-    let params = [TaskParams {
+    let mut params = [TaskParams {
         value: 1,
-        result: &raw mut result,
+        result: 0,
     }];
 
     for _ in 0..550 {
-        pool.run(compute_task, &params);
+        pool.run(compute_task, &mut params);
     }
-    assert_eq!(result, 3);
+    assert_eq!(params[0].result, 3);
 }

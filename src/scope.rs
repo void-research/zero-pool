@@ -1,24 +1,27 @@
-use crate::queue::Queue;
-use crate::task_batch::TaskBatch;
+use crate::pool::ZeroPool;
+use crate::task_batch::{ScopeWaiter, TaskBatch};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::thread::{self, Thread};
 
 /// A scope for spawning concurrent tasks that borrow from the local stack.
 ///
 /// All submitted tasks are guaranteed to complete before the scope exits.
 pub struct Scope<'scope, 'env: 'scope> {
-    counter: AtomicUsize,
-    queue: &'env Queue,
+    waiter: ScopeWaiter,
+    pool: &'env ZeroPool,
     thread: Thread,
     _marker: PhantomData<(&'scope mut &'scope (), &'env mut &'env ())>,
 }
 
 impl<'scope, 'env> Scope<'scope, 'env> {
-    pub(crate) fn new(queue: &'env Queue) -> Self {
+    pub(crate) fn new(pool: &'env ZeroPool) -> Self {
         Self {
-            counter: AtomicUsize::new(0),
-            queue,
+            waiter: ScopeWaiter {
+                counter: AtomicUsize::new(0),
+                panic: AtomicPtr::new(std::ptr::null_mut()),
+            },
+            pool,
             thread: thread::current(),
             _marker: PhantomData,
         }
@@ -26,27 +29,49 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 
     /// Submits tasks to the pool within this scope.
     #[inline]
-    pub fn run<T: 'scope>(&self, task_fn: fn(&T), params: &'scope [T]) {
+    pub fn run<T: Send + 'scope>(&self, task_fn: fn(&mut T), params: &'scope mut [T]) {
         if !params.is_empty() {
-            self.counter.fetch_add(params.len(), Ordering::Relaxed);
+            self.waiter
+                .counter
+                .fetch_add(params.len(), Ordering::Relaxed);
             let batch = unsafe {
                 TaskBatch::new(
                     task_fn,
                     params,
-                    Some((&raw const self.counter, self.thread.clone())),
+                    Some((&raw const self.waiter, self.thread.clone())),
                 )
             };
-            self.queue.enqueue(batch, params.len());
+            self.pool.enqueue(batch, params.len());
         }
     }
 
     /// Waits for all tasks currently submitted to this scope to complete.
     ///
     /// Can be called multiple times to synchronize between phases of work.
+    /// If any task panicked, resumes unwinding that panic once all tasks finish.
     #[inline]
     pub fn wait(&self) {
-        while self.counter.load(Ordering::Acquire) != 0 {
+        while self.waiter.counter.load(Ordering::Acquire) != 0 {
             thread::park();
+        }
+
+        if !self.waiter.panic.load(Ordering::Relaxed).is_null() {
+            self.rethrow_panic();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rethrow_panic(&self) {
+        let panic_ptr = self
+            .waiter
+            .panic
+            .swap(std::ptr::null_mut(), Ordering::Acquire);
+        if !panic_ptr.is_null() {
+            let payload = unsafe { Box::from_raw(panic_ptr) };
+            if !thread::panicking() {
+                std::panic::resume_unwind(*payload);
+            }
         }
     }
 
@@ -54,7 +79,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     #[must_use]
     #[inline]
     pub fn is_complete(&self) -> bool {
-        self.counter.load(Ordering::Acquire) == 0
+        self.waiter.counter.load(Ordering::Acquire) == 0
     }
 }
 

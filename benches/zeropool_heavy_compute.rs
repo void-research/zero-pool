@@ -8,14 +8,9 @@ use std::hint::black_box;
 use test::Bencher;
 use zero_pool::ZeroPool;
 
-struct HeavyComputeTask {
-    seed: u64,
-    result: *mut u64,
-}
-
-fn heavy_compute_task_fn(params: &HeavyComputeTask) {
+fn heavy_compute_task_fn(slot: &mut u64) {
     let mut sum: u64 = 0;
-    let mut x = params.seed;
+    let mut x = *slot;
 
     for _ in 0..HEAVY_COMPUTE_WORK_AMOUNT {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -28,9 +23,7 @@ fn heavy_compute_task_fn(params: &HeavyComputeTask) {
         }
     }
 
-    unsafe {
-        *params.result = sum;
-    }
+    *slot = sum;
 }
 
 #[bench]
@@ -46,17 +39,9 @@ fn heavy_compute(b: &mut Bencher) {
         .collect();
 
     b.iter(|| {
-        let mut results = vec![0; TASK_COUNT];
+        let mut results = seeds.clone();
 
-        let mut tasks = Vec::with_capacity(TASK_COUNT);
-        for (i, res) in results.iter_mut().enumerate() {
-            tasks.push(HeavyComputeTask {
-                seed: seeds[i],
-                result: res,
-            });
-        }
-
-        pool.run(heavy_compute_task_fn, &tasks);
+        pool.run(heavy_compute_task_fn, &mut results);
 
         black_box(results);
     });

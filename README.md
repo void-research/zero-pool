@@ -11,12 +11,12 @@ A FIFO MPMC thread pool with a single global queue and cooperative memory reclam
 - **Zero channels** - no std/crossbeam channel overhead
 - **Zero virtual dispatch** - function pointer dispatch avoids vtable lookups
 - **Zero core spinning** - all event-based
-- **Zero result transport cost** - tasks write directly to caller-provided memory
+- **Zero result transport cost** - tasks mutate caller-provided memory
 - **Zero per-worker queues** - single global queue structure = perfect workload balancing
 - **Zero external dependencies** - standard library only and stable Rust
 - **Zero heap tracking overhead** - scoped tasks synchronize via stack-allocated counters (no `Arc` per task)
 
-Using a result-via-parameters pattern means workers place results into caller-provided memory, removing thread transport overhead. The single global queue structure ensures optimal load balancing without the complexity of work-stealing or load redistribution algorithms.
+Using a result-via-parameters pattern means workers write results into caller-provided memory, removing thread transport overhead. The single global queue structure ensures optimal load balancing without the complexity of work-stealing or load redistribution algorithms.
 
 #### Notes
 - **`pool.run_detached`** allows fire-and-forget background tasks without waiting.
@@ -29,29 +29,28 @@ Using a result-via-parameters pattern means workers place results into caller-pr
 ```rust
 use zero_pool::ZeroPool;
 
-struct Params { iterations: usize, result: *mut u64 }
+struct Params { iterations: usize, result: u64 }
 
-fn compute(params: &Params) {
+fn compute(params: &mut Params) {
     let mut sum = 0;
     for i in 0..params.iterations { sum += i as u64; }
-    unsafe { *params.result = sum; }
+    params.result = sum;
 }
 
 let pool = ZeroPool::new();
 
 // Single task
-let mut result = 0;
-pool.run(compute, &[Params { iterations: 1000, result: &raw mut result }]);
-println!("Result: {}", result);
+let mut single = [Params { iterations: 1000, result: 0 }];
+pool.run(compute, &mut single);
+println!("Result: {}", single[0].result);
 
 // Batch
-let mut results = vec![0; 100];
-let tasks: Vec<_> = results.iter_mut().enumerate().map(|(i, r)| {
-    Params { iterations: 1000 + i * 10, result: r }
-}).collect();
+let mut tasks: Vec<_> = (0..100)
+    .map(|i| Params { iterations: 1000 + i * 10, result: 0 })
+    .collect();
 
-pool.run(compute, &tasks);
-println!("First result: {}", results[0]);
+pool.run(compute, &mut tasks);
+println!("First result: {}", tasks[0].result);
 ```
 
 ### Scoped Concurrent Tasks
@@ -61,32 +60,30 @@ Submit tasks of different types concurrently within a scope. All submitted tasks
 ```rust
 use zero_pool::ZeroPool;
 
-struct ComputeParams { work_amount: usize, result: *mut u64 }
-fn compute_task(params: &ComputeParams) {
+struct ComputeParams { work_amount: usize, result: u64 }
+fn compute_task(params: &mut ComputeParams) {
     let mut sum = 0;
     for i in 0..params.work_amount { sum += i as u64; }
-    unsafe { *params.result = sum; }
+    params.result = sum;
 }
 
-struct MultiplyParams { x: u64, y: u64, result: *mut u64 }
-fn multiply_task(params: &MultiplyParams) {
-    unsafe { *params.result = params.x * params.y; }
+struct MultiplyParams { x: u64, y: u64, result: u64 }
+fn multiply_task(params: &mut MultiplyParams) {
+    params.result = params.x * params.y;
 }
 
 let pool = ZeroPool::new();
-let mut compute_result = 0;
-let mut multiply_result = 0;
 
-let compute_params = [ComputeParams { work_amount: 1000, result: &raw mut compute_result }];
-let multiply_params = [MultiplyParams { x: 6, y: 7, result: &raw mut multiply_result }];
+let mut compute_params = [ComputeParams { work_amount: 1000, result: 0 }];
+let mut multiply_params = [MultiplyParams { x: 6, y: 7, result: 0 }];
 
 pool.scope(|s| {
     // Both tasks are queued and execute in parallel
-    s.run(compute_task, &compute_params);
-    s.run(multiply_task, &multiply_params);
+    s.run(compute_task, &mut compute_params);
+    s.run(multiply_task, &mut multiply_params);
 });
 
-println!("Compute: {}, Multiply: {}", compute_result, multiply_result);
+println!("Compute: {}, Multiply: {}", compute_params[0].result, multiply_params[0].result);
 ```
 
 ### Multi-Phase Coordination
@@ -94,14 +91,14 @@ println!("Compute: {}, Multiply: {}", compute_result, multiply_result);
 Call `s.wait()` mid-scope to synchronize between computation phases:
 
 ```rust
-let phase1_params = [Phase1Params { ... }];
-let phase2_params = [Phase2Params { ... }];
+let mut phase1_params = [Phase1Params { ... }];
+let mut phase2_params = [Phase2Params { ... }];
 
 pool.scope(|s| {
-    s.run(phase1_task, &phase1_params);
+    s.run(phase1_task, &mut phase1_params);
     s.wait();
-    // Phase 2 can use outputs from Phase 1
-    s.run(phase2_task, &phase2_params);
+    // Phase 2 runs after Phase 1 completes
+    s.run(phase2_task, &mut phase2_params);
 });
 ```
 
@@ -110,14 +107,14 @@ pool.scope(|s| {
 ```rust
 use zero_pool::global_pool;
 
-struct Params { work: usize, result: *mut u64 }
-fn task(p: &Params) {
+struct Params { work: usize, result: u64 }
+fn task(p: &mut Params) {
     let mut sum: u64 = 0;
     for i in 0..p.work { sum = sum.wrapping_add(i as u64); }
-    unsafe { *p.result = sum; }
+    p.result = sum;
 }
 
-let mut result = 0;
-global_pool().run(task, &[Params { work: 1_000, result: &raw mut result }]);
-println!("Result: {}", result);
+let mut params = [Params { work: 1_000, result: 0 }];
+global_pool().run(task, &mut params);
+println!("Result: {}", params[0].result);
 ```

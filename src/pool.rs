@@ -1,5 +1,6 @@
 use crate::{
     queue::Queue,
+    retired_list::RetiredList,
     scope::{Scope, ScopeGuard},
     task_batch::TaskBatch,
     worker::spawn_worker,
@@ -17,7 +18,7 @@ use std::{
 /// directly to caller-provided memory via function pointers without virtual dispatch.
 pub struct ZeroPool {
     queue: Arc<Queue>,
-    workers: Box<[JoinHandle<()>]>,
+    workers: Box<[JoinHandle<RetiredList>]>,
 }
 
 impl ZeroPool {
@@ -58,11 +59,7 @@ impl ZeroPool {
         let queue = Arc::new(Queue::new(worker_count));
 
         let workers = (0..worker_count)
-            .map(|id| {
-                let handle = spawn_worker(id, queue.clone());
-                queue.register_thread(id, handle.thread().clone());
-                handle
-            })
+            .map(|id| spawn_worker(id, queue.clone()))
             .collect();
 
         ZeroPool { queue, workers }
@@ -71,55 +68,62 @@ impl ZeroPool {
     /// Creates a scope for executing concurrent tasks that can borrow from the stack.
     ///
     /// All tasks are guaranteed to complete before `scope` returns.
+    /// If any task panics, the panic is propagated to the caller once all tasks complete.
     ///
     /// # Examples
     ///
     /// ```rust
     /// use zero_pool::ZeroPool;
     ///
-    /// struct Params { value: u64, result: *mut u64 }
-    /// fn compute(p: &Params) { unsafe { *p.result = p.value * 2; } }
+    /// struct Params { value: u64, result: u64 }
+    /// fn compute(p: &mut Params) { p.result = p.value * 2; }
     ///
     /// let pool = ZeroPool::new();
-    /// let mut r1 = 0;
-    /// let mut r2 = 0;
-    ///
-    /// let p1 = [Params { value: 10, result: &raw mut r1 }];
-    /// let p2 = [Params { value: 20, result: &raw mut r2 }];
+    /// let mut p1 = [Params { value: 10, result: 0 }];
+    /// let mut p2 = [Params { value: 20, result: 0 }];
     ///
     /// pool.scope(|s| {
-    ///     s.run(compute, &p1);
-    ///     s.run(compute, &p2);
+    ///     s.run(compute, &mut p1);
+    ///     s.run(compute, &mut p2);
     /// });
     ///
-    /// assert_eq!(r1, 20);
-    /// assert_eq!(r2, 40);
+    /// assert_eq!(p1[0].result, 20);
+    /// assert_eq!(p2[0].result, 40);
     /// ```
     #[inline]
     pub fn scope<'env, F, R>(&'env self, f: F) -> R
     where
         F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> R,
     {
-        let scope = Scope::new(&self.queue);
+        let scope = Scope::new(self);
         let _guard = ScopeGuard(&scope);
         f(&scope)
     }
 
     /// Submits tasks and waits for all to complete.
     ///
+    /// If any task panics, the panic is propagated to the caller once all tasks complete.
+    /// Zero-sized parameter types (`size_of::<T>() == 0`) are rejected at compile time.
+    ///
     /// ```rust
     /// use zero_pool::ZeroPool;
     ///
-    /// struct Params { value: u64, result: *mut u64 }
-    /// fn compute(p: &Params) { unsafe { *p.result = p.value * 2; } }
+    /// struct Params { value: u64, result: u64 }
+    /// fn compute(p: &mut Params) { p.result = p.value * 2; }
     ///
     /// let pool = ZeroPool::new();
-    /// let mut result = 0;
-    /// pool.run(compute, &[Params { value: 42, result: &raw mut result }]);
-    /// assert_eq!(result, 84);
+    /// let mut params = [Params { value: 42, result: 0 }];
+    /// pool.run(compute, &mut params);
+    /// assert_eq!(params[0].result, 84);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use zero_pool::ZeroPool;
+    /// let pool = ZeroPool::new();
+    /// pool.run(|_: &mut ()| {}, &mut [(), ()]);
     /// ```
     #[inline]
-    pub fn run<T>(&self, task_fn: fn(&T), params: &[T]) {
+    pub fn run<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
         self.scope(|s| s.run(task_fn, params));
     }
 
@@ -127,13 +131,19 @@ impl ZeroPool {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `params` remains valid until all tasks finish.
+    /// The caller must ensure that `params` is valid for mutable access and remains
+    /// alive without aliasing until all tasks finish.
     #[inline]
-    pub unsafe fn run_detached<T>(&self, task_fn: fn(&T), params: *const [T]) {
+    pub unsafe fn run_detached<T: Send>(&self, task_fn: fn(&mut T), params: *mut [T]) {
         if !params.is_empty() {
             let batch = unsafe { TaskBatch::new(task_fn, params, None) };
-            self.queue.enqueue(batch, params.len());
+            self.enqueue(batch, params.len());
         }
+    }
+
+    #[inline]
+    pub(crate) fn enqueue(&self, batch: *mut TaskBatch, count: usize) {
+        self.queue.enqueue(batch, count, &self.workers);
     }
 }
 
@@ -150,10 +160,14 @@ impl Default for ZeroPool {
 
 impl Drop for ZeroPool {
     fn drop(&mut self) {
-        self.queue.shutdown();
+        self.queue.shutdown(&self.workers);
 
-        for handle in std::mem::take(&mut self.workers) {
-            let _ = handle.join();
-        }
+        // Hold all workers' retired lists until every worker has exited so no
+        // worker drops a batch that another worker is still referencing.
+        let _retired: Vec<_> = std::mem::take(&mut self.workers)
+            .into_vec()
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect();
     }
 }

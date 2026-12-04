@@ -8,14 +8,8 @@ use std::hint::black_box;
 use test::Bencher;
 use zero_pool::ZeroPool;
 
-struct IndexTask {
-    result: *mut u64,
-}
-
-fn index_task_fn(params: &IndexTask) {
-    unsafe {
-        *params.result = 42;
-    }
+fn index_task_fn(result: &mut u64) {
+    *result = 42;
 }
 
 #[bench]
@@ -25,12 +19,7 @@ fn overhead(b: &mut Bencher) {
     b.iter(|| {
         let mut results = vec![0; TASK_COUNT];
 
-        let mut tasks = Vec::with_capacity(TASK_COUNT);
-        for result in results.iter_mut().take(TASK_COUNT) {
-            tasks.push(IndexTask { result });
-        }
-
-        pool.run(index_task_fn, &tasks);
+        pool.run(index_task_fn, &mut results);
 
         black_box(results);
     });

@@ -1,9 +1,8 @@
 use crate::retired_list::RetiredList;
 use crate::task_batch::TaskBatch;
 use crate::{PaddedType, TaskParamPointer};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering, fence};
-use std::thread::{self, Thread};
+use std::thread::{self, JoinHandle};
 
 const NOT_IN_CRITICAL: usize = usize::MAX;
 pub const EPOCH_MASK: usize = usize::MAX >> 1; // use only lower bits for epoch
@@ -17,15 +16,14 @@ pub struct Queue {
     head: PaddedType<AtomicPtr<TaskBatch>>,
     tail: PaddedType<AtomicPtr<TaskBatch>>,
     global_epoch: PaddedType<AtomicUsize>,
-    local_epochs: Box<[PaddedType<AtomicUsize>]>,
-    worker_states: Box<[PaddedType<AtomicU8>]>,
-    threads: Box<[OnceLock<Thread>]>,
+    pub local_epochs: Box<[PaddedType<AtomicUsize>]>,
+    pub worker_states: Box<[PaddedType<AtomicU8>]>,
     shutdown: AtomicBool,
 }
 
 impl Queue {
     pub fn new(worker_count: usize) -> Self {
-        let anchor = unsafe { TaskBatch::new(|(): &()| {}, &[], None) };
+        let anchor = unsafe { TaskBatch::new(|_: &mut u8| {}, &mut [], None) };
 
         let local_epochs = (0..worker_count)
             .map(|_| PaddedType(AtomicUsize::new(NOT_IN_CRITICAL)))
@@ -35,32 +33,32 @@ impl Queue {
             .map(|_| PaddedType(AtomicU8::new(STATE_RUNNING)))
             .collect();
 
-        let threads = (0..worker_count).map(|_| OnceLock::new()).collect();
-
         Queue {
             head: PaddedType(AtomicPtr::new(anchor)),
             tail: PaddedType(AtomicPtr::new(anchor)),
             global_epoch: PaddedType(AtomicUsize::new(0)),
             local_epochs,
             worker_states,
-            threads,
             shutdown: AtomicBool::new(false),
         }
     }
 
-    pub fn enqueue(&self, batch: *mut TaskBatch, count: usize) {
-        let prev_tail = self.tail.swap(batch, Ordering::Release);
+    pub fn enqueue(
+        &self,
+        batch: *mut TaskBatch,
+        count: usize,
+        workers: &[JoinHandle<RetiredList>],
+    ) {
+        let prev_tail = self.tail.swap(batch, Ordering::AcqRel);
         unsafe {
-            (*prev_tail).next.store(batch, Ordering::Release);
+            (*prev_tail).links.next.store(batch, Ordering::Release);
         }
 
-        let mut remaining = count.min(self.threads.len());
+        let mut remaining = count.min(workers.len());
 
-        for (state, thread_oncelock) in self.worker_states.iter().zip(self.threads.iter()) {
-            if state.swap(STATE_NOTIFIED, Ordering::Release) == STATE_SLEEPING
-                && let Some(thread) = thread_oncelock.get()
-            {
-                thread.unpark();
+        for (state, handle) in self.worker_states.iter().zip(workers.iter()) {
+            if state.swap(STATE_NOTIFIED, Ordering::Release) == STATE_SLEEPING {
+                handle.thread().unpark();
                 remaining -= 1;
                 if remaining == 0 {
                     break;
@@ -71,14 +69,14 @@ impl Queue {
 
     pub fn get_next_batch(
         &self,
-        worker_id: usize,
+        local_epoch: &AtomicUsize,
         retired_list: &mut RetiredList,
     ) -> Option<(&TaskBatch, TaskParamPointer)> {
         let global_epoch = self.global_epoch.load(Ordering::Relaxed) & EPOCH_MASK;
         // if our epoch is already current then avoid the SeqCst barrier
-        if self.local_epochs[worker_id].load(Ordering::Relaxed) != global_epoch {
+        if local_epoch.load(Ordering::Relaxed) != global_epoch {
             // publish epoch before touching queue nodes to prevent reclamation races
-            self.local_epochs[worker_id].store(global_epoch, Ordering::Relaxed);
+            local_epoch.store(global_epoch, Ordering::Relaxed);
             fence(Ordering::SeqCst);
         }
 
@@ -91,7 +89,7 @@ impl Queue {
                 return Some((batch, param));
             }
 
-            let next = batch.next.load(Ordering::Acquire);
+            let next = batch.links.next.load(Ordering::Acquire);
             if next.is_null() {
                 return None;
             }
@@ -115,19 +113,15 @@ impl Queue {
         }
     }
 
-    pub fn register_thread(&self, worker_id: usize, thread: Thread) {
-        let _ = self.threads[worker_id].set(thread);
-    }
-
     // wait until work is available or shutdown
     // returns true if work is available, false if shutdown
-    pub fn wait_for_work(&self, worker_id: usize) -> bool {
+    pub fn wait_for_work(&self, local_epoch: &AtomicUsize, worker_state: &AtomicU8) -> bool {
         loop {
-            if self.shutdown.load(Ordering::Relaxed) {
+            if self.shutdown.load(Ordering::Acquire) {
                 return false;
             }
 
-            if self.worker_states[worker_id]
+            if worker_state
                 .compare_exchange(
                     STATE_RUNNING,
                     STATE_SLEEPING,
@@ -136,17 +130,15 @@ impl Queue {
                 )
                 .is_err()
             {
-                self.worker_states[worker_id].store(STATE_RUNNING, Ordering::Relaxed);
+                worker_state.swap(STATE_RUNNING, Ordering::Acquire);
                 return true;
             }
 
-            self.local_epochs[worker_id].store(NOT_IN_CRITICAL, Ordering::Relaxed);
+            local_epoch.store(NOT_IN_CRITICAL, Ordering::Relaxed);
 
             thread::park();
 
-            if self.worker_states[worker_id].swap(STATE_RUNNING, Ordering::Acquire)
-                == STATE_NOTIFIED
-            {
+            if worker_state.swap(STATE_RUNNING, Ordering::Acquire) == STATE_NOTIFIED {
                 return true;
             }
         }
@@ -174,13 +166,12 @@ impl Queue {
         min_epoch
     }
 
-    pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+    pub fn shutdown(&self, workers: &[JoinHandle<RetiredList>]) {
+        self.shutdown.store(true, Ordering::Release);
 
-        self.threads
-            .iter()
-            .filter_map(OnceLock::get)
-            .for_each(Thread::unpark);
+        for handle in workers {
+            handle.thread().unpark();
+        }
     }
 }
 
@@ -189,7 +180,7 @@ impl Drop for Queue {
         let mut current = self.head.load(Ordering::Relaxed);
         while !current.is_null() {
             let batch = unsafe { Box::from_raw(current) };
-            current = batch.next.load(Ordering::Relaxed);
+            current = batch.links.next.load(Ordering::Relaxed);
         }
     }
 }

@@ -8,14 +8,14 @@
 //! ```rust
 //! use zero_pool::ZeroPool;
 //!
-//! struct Params { value: u64, result: *mut u64 }
+//! struct Params { value: u64, result: u64 }
 //!
-//! fn task(p: &Params) { unsafe { *p.result = p.value * 2; } }
+//! fn task(p: &mut Params) { p.result = p.value * 2; }
 //!
 //! let pool = ZeroPool::new();
-//! let mut result = 0;
-//! pool.run(task, &[Params { value: 42, result: &raw mut result }]);
-//! assert_eq!(result, 84);
+//! let mut params = [Params { value: 42, result: 0 }];
+//! pool.run(task, &mut params);
+//! assert_eq!(params[0].result, 84);
 //! ```
 
 mod pool;
