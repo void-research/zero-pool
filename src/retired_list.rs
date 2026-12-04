@@ -47,6 +47,10 @@ impl RetiredList {
     #[cold]
     #[inline(never)]
     fn clean(&mut self, queue: &Queue) {
+        if self.head.is_null() {
+            return;
+        }
+
         let safe_epoch = queue.advance_and_min_epoch();
         let mut current = self.head;
 

@@ -1,11 +1,12 @@
 use crate::{
     queue::Queue,
     retired_list::RetiredList,
-    scope::{Scope, ScopeGuard},
-    task_batch::TaskBatch,
+    scope::Scope,
+    task_batch::{TaskBatch, Waiter},
     worker::spawn_worker,
 };
 use std::{
+    mem::DropGuard,
     num::NonZeroUsize,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -17,8 +18,8 @@ use std::{
 /// FIFO queue and cooperative memory reclamation. Tasks write their results
 /// directly to caller-provided memory via function pointers without virtual dispatch.
 pub struct ZeroPool {
-    queue: Arc<Queue>,
-    workers: Box<[JoinHandle<RetiredList>]>,
+    pub(crate) queue: Arc<Queue>,
+    pub(crate) workers: Box<[JoinHandle<RetiredList>]>,
 }
 
 impl ZeroPool {
@@ -90,13 +91,12 @@ impl ZeroPool {
     /// assert_eq!(p1[0].result, 20);
     /// assert_eq!(p2[0].result, 40);
     /// ```
-    #[inline]
     pub fn scope<'env, F, R>(&'env self, f: F) -> R
     where
         F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> R,
     {
         let scope = Scope::new(self);
-        let _guard = ScopeGuard(&scope);
+        let _guard = DropGuard::new(&scope, Scope::wait);
         f(&scope)
     }
 
@@ -122,9 +122,19 @@ impl ZeroPool {
     /// let pool = ZeroPool::new();
     /// pool.run(|_: &mut ()| {}, &mut [(), ()]);
     /// ```
-    #[inline]
     pub fn run<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
-        self.scope(|s| s.run(task_fn, params));
+        if !params.is_empty() {
+            let waiter = Waiter::new(params.len());
+            let batch = unsafe {
+                TaskBatch::new(
+                    task_fn,
+                    params,
+                    Some((&raw const waiter, thread::current())),
+                )
+            };
+            self.queue.enqueue(batch, params.len(), &self.workers);
+            waiter.wait();
+        }
     }
 
     /// Submits tasks without waiting for completion.
@@ -133,17 +143,11 @@ impl ZeroPool {
     ///
     /// The caller must ensure that `params` is valid for mutable access and remains
     /// alive without aliasing until all tasks finish.
-    #[inline]
     pub unsafe fn run_detached<T: Send>(&self, task_fn: fn(&mut T), params: *mut [T]) {
         if !params.is_empty() {
             let batch = unsafe { TaskBatch::new(task_fn, params, None) };
-            self.enqueue(batch, params.len());
+            self.queue.enqueue(batch, params.len(), &self.workers);
         }
-    }
-
-    #[inline]
-    pub(crate) fn enqueue(&self, batch: *mut TaskBatch, count: usize) {
-        self.queue.enqueue(batch, count, &self.workers);
     }
 }
 
@@ -152,7 +156,6 @@ impl Default for ZeroPool {
     ///
     /// Equivalent to calling `ZeroPool::new()`. Worker count is determined by
     /// `std::thread::available_parallelism()`, falling back to 1 if unavailable.
-    #[inline]
     fn default() -> Self {
         Self::new()
     }
