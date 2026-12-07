@@ -93,6 +93,8 @@ impl TaskBatch {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn record_panic(&self, payload: Box<dyn Any + Send>) {
         if let Some((waiter, _)) = &self.waiter {
             let raw = Box::into_raw(Box::new(payload));
