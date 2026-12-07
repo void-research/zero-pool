@@ -1,6 +1,6 @@
 # Miri Verification
 
-**Last Verified:** Zero-Pool v0.10.0
+**Last Verified:** Zero-Pool v0.10.1
 
 This directory contains integration tests verified by **Miri** (Rust's MIR interpreter) to ensure the thread pool is free of data races, deadlocks, memory leaks, and undefined behavior.
 
@@ -28,7 +28,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running tests/integration.rs (target/miri/x86_64-unknown-linux-gnu/debug/build/zero-pool/2995cd8601164797/out/integration-2995cd8601164797)
 
-running 19 tests
+running 20 tests
 test test_basic_functionality ... ok
 test test_batch_submission ... ok
 test test_concurrent_producers ... ok
@@ -46,22 +46,23 @@ test test_scope ... ok
 test test_scope_closure_and_worker_both_panic ... ok
 test test_scope_panic_safety ... ok
 test test_scope_wait_and_is_complete ... ok
+test test_single_item_panic_propagation ... ok
 test test_worker_counts ... ok
 test test_worker_panic_propagation ... ok
 
-test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.13s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.87s
 
    Doc-tests zero_pool
 
 running 6 tests
 test src/pool.rs - pool::ZeroPool::new (line 35) ... ok
 test src/lib.rs - (line 8) ... ok
-test src/pool.rs - pool::ZeroPool::run_mut (line 131) ... ok
+test src/pool.rs - pool::ZeroPool::run_mut (line 137) ... ok
 test src/pool.rs - pool::ZeroPool::run (line 108) ... ok
 test src/pool.rs - pool::ZeroPool::scope (line 77) ... ok
 test src/pool.rs - pool::ZeroPool::with_workers (line 53) ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
 
 all doctests ran in 0.19s; merged doctests compilation took 0.01s
 ```
@@ -78,7 +79,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running tests/integration.rs (target/miri/x86_64-unknown-linux-gnu/debug/build/zero-pool/2995cd8601164797/out/integration-2995cd8601164797)
 
-running 19 tests
+running 20 tests
 test test_basic_functionality ... ok
 test test_batch_submission ... ok
 test test_concurrent_producers ... ok
@@ -96,22 +97,23 @@ test test_scope ... ok
 test test_scope_closure_and_worker_both_panic ... ok
 test test_scope_panic_safety ... ok
 test test_scope_wait_and_is_complete ... ok
+test test_single_item_panic_propagation ... ok
 test test_worker_counts ... ok
 test test_worker_panic_propagation ... ok
 
-test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.40s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.61s
 
    Doc-tests zero_pool
 
 running 6 tests
 test src/pool.rs - pool::ZeroPool::new (line 35) ... ok
-test src/pool.rs - pool::ZeroPool::run_mut (line 131) ... ok
 test src/lib.rs - (line 8) ... ok
+test src/pool.rs - pool::ZeroPool::run_mut (line 137) ... ok
 test src/pool.rs - pool::ZeroPool::run (line 108) ... ok
 test src/pool.rs - pool::ZeroPool::scope (line 77) ... ok
 test src/pool.rs - pool::ZeroPool::with_workers (line 53) ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
 
-all doctests ran in 0.21s; merged doctests compilation took 0.01s
+all doctests ran in 0.20s; merged doctests compilation took 0.01s
 ```
