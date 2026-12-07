@@ -247,12 +247,19 @@ fn test_worker_panic_propagation() {
     assert_eq!(err.downcast_ref::<&str>(), Some(&"boom from worker"));
 
     // Pool and workers remain healthy after panic
-    let mut check = [TaskParams {
-        value: 7,
-        result: 0,
-    }];
+    let mut check = [
+        TaskParams {
+            value: 7,
+            result: 0,
+        },
+        TaskParams {
+            value: 8,
+            result: 0,
+        },
+    ];
     pool.run_mut(compute_task, &mut check);
     assert_eq!(check[0].result, 15);
+    assert_eq!(check[1].result, 17);
 }
 
 #[test]
@@ -396,12 +403,19 @@ fn test_detached_panic_keeps_pool_healthy() {
     }
 
     // Subsequent work must still run on healthy workers
-    let mut check = [TaskParams {
-        value: 9,
-        result: 0,
-    }];
+    let mut check = [
+        TaskParams {
+            value: 9,
+            result: 0,
+        },
+        TaskParams {
+            value: 10,
+            result: 0,
+        },
+    ];
     pool.run_mut(compute_task, &mut check);
     assert_eq!(check[0].result, 19);
+    assert_eq!(check[1].result, 21);
 
     drop(pool);
     unsafe {
@@ -460,13 +474,20 @@ fn test_consecutive_batches() {
 fn test_reclaim_trigger() {
     // >256 submissions for each worker
     let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
-    let mut params = [TaskParams {
-        value: 1,
-        result: 0,
-    }];
+    let mut params = [
+        TaskParams {
+            value: 1,
+            result: 0,
+        },
+        TaskParams {
+            value: 2,
+            result: 0,
+        },
+    ];
 
     for _ in 0..550 {
         pool.run_mut(compute_task, &mut params);
     }
     assert_eq!(params[0].result, 3);
+    assert_eq!(params[1].result, 5);
 }

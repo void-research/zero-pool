@@ -119,8 +119,14 @@ impl ZeroPool {
     /// assert_eq!(sum.load(Ordering::Relaxed), 42);
     /// ```
     pub fn run<T: Sync>(&self, task_fn: fn(&T), params: &[T]) {
-        let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
-        unsafe { self.run_raw(fn_ptr, std::ptr::from_ref(params).cast_mut()) };
+        match params {
+            [] => {}
+            [single] => task_fn(single),
+            _ => {
+                let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
+                unsafe { self.run_raw(fn_ptr, std::ptr::from_ref(params).cast_mut()) };
+            }
+        }
     }
 
     /// Submits mutable tasks and waits for all to complete.
@@ -140,8 +146,14 @@ impl ZeroPool {
     /// assert_eq!(params[0].result, 84);
     /// ```
     pub fn run_mut<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
-        let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
-        unsafe { self.run_raw(fn_ptr, params) };
+        match params {
+            [] => {}
+            [single] => task_fn(single),
+            _ => {
+                let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
+                unsafe { self.run_raw(fn_ptr, params) };
+            }
+        }
     }
 
     /// Submits tasks without waiting for completion.
@@ -167,14 +179,11 @@ impl ZeroPool {
     }
 
     unsafe fn run_raw<T>(&self, fn_ptr: TaskFnPointer, params: *mut [T]) {
-        if !params.is_empty() {
-            let waiter = Waiter::new(params.len());
-            let batch = unsafe {
-                TaskBatch::new(fn_ptr, params, Some((&raw const waiter, thread::current())))
-            };
-            self.queue.enqueue(batch, params.len(), &self.workers);
-            waiter.wait();
-        }
+        let waiter = Waiter::new(params.len());
+        let batch =
+            unsafe { TaskBatch::new(fn_ptr, params, Some((&raw const waiter, thread::current()))) };
+        self.queue.enqueue(batch, params.len(), &self.workers);
+        waiter.wait();
     }
 
     unsafe fn run_detached_raw<T>(&self, fn_ptr: TaskFnPointer, params: *mut [T]) {
