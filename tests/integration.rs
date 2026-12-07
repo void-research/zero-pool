@@ -312,6 +312,14 @@ fn test_single_item_panic_propagation() {
         panic!("single boom");
     }
 
+    struct DropRunner<'a>(&'a ZeroPool);
+    impl Drop for DropRunner<'_> {
+        fn drop(&mut self) {
+            let mut item = [0u64];
+            self.0.run_mut(always_panic, &mut item);
+        }
+    }
+
     let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
 
     let mut item = [0u64];
@@ -320,14 +328,6 @@ fn test_single_item_panic_propagation() {
     }));
     let err = result.expect_err("single-item panic should unwind to caller");
     assert_eq!(err.downcast_ref::<&str>(), Some(&"single boom"));
-
-    struct DropRunner<'a>(&'a ZeroPool);
-    impl Drop for DropRunner<'_> {
-        fn drop(&mut self) {
-            let mut item = [0u64];
-            self.0.run_mut(always_panic, &mut item);
-        }
-    }
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = DropRunner(&pool);
