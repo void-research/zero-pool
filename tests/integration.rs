@@ -74,14 +74,21 @@ fn test_read_only_run_and_scope() {
 #[cfg(not(miri))]
 fn test_global_pool_usage() {
     let pool = zero_pool::global_pool();
-    let mut params = [TaskParams {
-        value: 21,
-        result: 0,
-    }];
+    let mut params = [
+        TaskParams {
+            value: 21,
+            result: 0,
+        },
+        TaskParams {
+            value: 22,
+            result: 0,
+        },
+    ];
 
     pool.run_mut(compute_task, &mut params);
 
     assert_eq!(params[0].result, 43);
+    assert_eq!(params[1].result, 45);
     assert!(
         std::ptr::eq(pool, zero_pool::global_pool()),
         "Global pool should be a singleton"
@@ -297,6 +304,37 @@ fn test_scope_closure_and_worker_both_panic() {
 
     let err = result.expect_err("closure panic should unwind without double-panic abort");
     assert_eq!(err.downcast_ref::<&str>(), Some(&"closure panic"));
+}
+
+#[test]
+fn test_single_item_panic_propagation() {
+    fn always_panic(_: &mut u64) {
+        panic!("single boom");
+    }
+
+    let pool = ZeroPool::with_workers(NonZeroUsize::new(2).unwrap());
+
+    let mut item = [0u64];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.run_mut(always_panic, &mut item);
+    }));
+    let err = result.expect_err("single-item panic should unwind to caller");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"single boom"));
+
+    struct DropRunner<'a>(&'a ZeroPool);
+    impl Drop for DropRunner<'_> {
+        fn drop(&mut self) {
+            let mut item = [0u64];
+            self.0.run_mut(always_panic, &mut item);
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = DropRunner(&pool);
+        panic!("outer panic");
+    }));
+    let err = result.expect_err("outer panic should unwind without double-panic abort");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"outer panic"));
 }
 
 #[test]

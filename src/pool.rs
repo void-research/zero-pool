@@ -121,7 +121,7 @@ impl ZeroPool {
     pub fn run<T: Sync>(&self, task_fn: fn(&T), params: &[T]) {
         match params {
             [] => {}
-            [single] => task_fn(single),
+            [single] if !thread::panicking() => task_fn(single),
             _ => {
                 let fn_ptr = unsafe { std::mem::transmute::<fn(&T), TaskFnPointer>(task_fn) };
                 unsafe { self.run_raw(fn_ptr, std::ptr::from_ref(params).cast_mut()) };
@@ -148,7 +148,7 @@ impl ZeroPool {
     pub fn run_mut<T: Send>(&self, task_fn: fn(&mut T), params: &mut [T]) {
         match params {
             [] => {}
-            [single] => task_fn(single),
+            [single] if !thread::panicking() => task_fn(single),
             _ => {
                 let fn_ptr = unsafe { std::mem::transmute::<fn(&mut T), TaskFnPointer>(task_fn) };
                 unsafe { self.run_raw(fn_ptr, params) };
