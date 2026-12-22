@@ -4,7 +4,7 @@ use crate::{
     retired_list::RetiredList,
     scope::Scope,
     task_batch::{TaskBatch, Waiter},
-    worker::spawn_worker,
+    worker::worker_loop,
 };
 use std::{
     mem::DropGuard,
@@ -48,6 +48,10 @@ impl ZeroPool {
     /// for example when coordinating with other thread pools or
     /// when you know the optimal count for your specific workload.
     ///
+    /// # Panics
+    ///
+    /// Panics if spawning a worker thread fails.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -61,7 +65,15 @@ impl ZeroPool {
         let queue = Arc::new(Queue::new(worker_count));
 
         let workers = (0..worker_count)
-            .map(|id| spawn_worker(id, queue.clone()))
+            .map(|id| {
+                let queue = queue.clone();
+                thread::Builder::new()
+                    .name(format!("zp{id}"))
+                    .spawn(move || {
+                        worker_loop(&queue, &queue.local_epochs[id], &queue.worker_states[id])
+                    })
+                    .expect("spawn failed")
+            })
             .collect();
 
         ZeroPool { queue, workers }
