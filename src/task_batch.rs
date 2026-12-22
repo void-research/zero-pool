@@ -11,7 +11,6 @@ pub struct Waiter {
 }
 
 impl Waiter {
-    #[inline]
     pub fn new(initial_count: usize) -> Self {
         Self {
             counter: AtomicUsize::new(initial_count),
